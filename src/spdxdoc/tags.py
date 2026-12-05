@@ -99,19 +99,23 @@ def _tokens(text):
             index += 1
             continue
         start = index
-        while index < len(text) and text[index] not in " ":
+        while index < len(text) and text[index] not in " ()":
             index += 1
         tokens.append(text[start:index])
     return tokens
 
 
 def _license_id(token):
-    if token.upper() in LICENSE_IDS:
+    if token in LICENSE_IDS:
         return token
     if not token.startswith("LicenseRef-"):
         raise ValueError(ERROR)
     suffix = token[len("LicenseRef-"):]
+    if not 1 <= len(suffix) <= 40:
+        raise ValueError(ERROR)
     if any(char not in ID_CHARS for char in suffix):
+        raise ValueError(ERROR)
+    if suffix[0] in ".-" or suffix[-1] in ".-":
         raise ValueError(ERROR)
     return token
 
@@ -144,17 +148,17 @@ def _parse_factor(tokens, index):
 
 
 def _parse_and(tokens, index):
-    node, index = _parse_or(tokens, index)
+    node, index = _parse_factor(tokens, index)
     while index < len(tokens) and tokens[index] == "AND":
-        right, index = _parse_or(tokens, index + 1)
+        right, index = _parse_factor(tokens, index + 1)
         node = ("and", node, right)
     return node, index
 
 
 def _parse_or(tokens, index):
-    node, index = _parse_factor(tokens, index)
+    node, index = _parse_and(tokens, index)
     while index < len(tokens) and tokens[index] == "OR":
-        right, index = _parse_factor(tokens, index + 1)
+        right, index = _parse_and(tokens, index + 1)
         node = ("or", node, right)
     return node, index
 
@@ -168,7 +172,7 @@ def parse_expression(text):
     tokens = _tokens(text)
     if not tokens:
         raise ValueError(ERROR)
-    node, index = _parse_and(tokens, 0)
+    node, index = _parse_or(tokens, 0)
     if index != len(tokens):
         raise ValueError(ERROR)
     return node
@@ -214,10 +218,10 @@ def _package(entry):
     concluded = parse_expression(entry["licenseConcluded"])
     declared = parse_expression(entry["licenseDeclared"])
     raw = entry["checksums"]
-    if not isinstance(raw, dict) or not (set(raw) & set(CHECKSUM_ALGS)):
+    if not isinstance(raw, dict) or set(raw) != set(CHECKSUM_ALGS):
         raise ValueError(ERROR)
     checksums = {}
-    for alg in raw:
+    for alg in CHECKSUM_ALGS:
         checksums[alg] = _hexid(raw[alg], CHECKSUM_WIDTHS[alg])
     return {
         "id": spdxid,
@@ -238,7 +242,7 @@ def parse_packages(state):
     for entry in state["raw_packages"]:
         package = _package(entry)
         spdxid = package["id"]
-        if spdxid.lower() in [item.lower() for item in ids]:
+        if spdxid in ids:
             raise ValueError(ERROR)
         ids.append(spdxid)
         packages.append(package)
@@ -275,7 +279,10 @@ def check_relationships(state):
         kind = entry["relationshipType"]
         if kind not in REL_TYPES:
             raise ValueError(ERROR)
-        seen.add((source, kind, target))
+        triple = (source, kind, target)
+        if triple in seen:
+            raise ValueError(ERROR)
+        seen.add(triple)
         if kind == "DESCRIBES":
             if source != DOCUMENT_ID or target not in known:
                 raise ValueError(ERROR)
@@ -300,6 +307,8 @@ def check_relationships(state):
             if levels[child] is None:
                 levels[child] = levels[current] + 1
                 queue.append(child)
+    if any(levels[spdxid] is None for spdxid in ids):
+        raise ValueError(ERROR)
     order = sorted(
         ids,
         key=lambda item: (levels[item] if levels[item] is not None else MAX_PACKAGES, item),
@@ -327,7 +336,7 @@ def _evaluate(node, allowed):
         return node[1] in allowed and node[2] in EXCEPTIONS
     if kind == "and":
         return _evaluate(node[1], allowed) and _evaluate(node[2], allowed)
-    return _evaluate(node[1], allowed) and _evaluate(node[2], allowed)
+    return _evaluate(node[1], allowed) or _evaluate(node[2], allowed)
 
 
 def evaluate_licenses(state, allowed):
@@ -371,7 +380,7 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0, floor=1):
         return state
     now = _count(now, 0, MAX_CLOCK)
     floor = _count(floor, 1, MAX_DOC_VERSION)
-    if state["validUntil"] < now:
+    if state["validUntil"] <= now:
         raise ValueError(ERROR)
     if state["version"] < floor:
         raise ValueError(ERROR)
